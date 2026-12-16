@@ -68,6 +68,12 @@ import {
     getWebTokenizer,
 } from '../tokenizers.js';
 import { getVertexAIAuth, getProjectIdFromServiceAccount } from '../google.js';
+import {
+    convertToInteractionsPayload,
+    executeVertexInteraction,
+    isGemini4Model,
+    isVertexInteractionsSupportedRegion,
+} from '../vertex-interactions.js';
 import { getCookieSecret } from '../../users.js';
 import { fetchGoogleModels, GoogleModelsHttpError } from './google-models.js';
 import { addClientNameHeaders } from '../../additional-headers.js';
@@ -498,6 +504,7 @@ async function sendMakerSuiteRequest(request, response) {
     const imageSize = String(request.body.request_image_resolution);
     const isGemma3 = /gemma-3/.test(model);
     const isLearnLM = model.includes('learnlm');
+    const isGemini4 = isGemini4Model(model);
 
     const responseMimeType = request.body.responseMimeType ?? (request.body.json_schema ? 'application/json' : undefined);
     const responseSchema = request.body.responseSchema ?? (request.body.json_schema ? request.body.json_schema.value : undefined);
@@ -526,10 +533,10 @@ async function sendMakerSuiteRequest(request, response) {
             'gemini-3.1-flash-image',
         ];
 
-        const isThinkingConfigModel = m => (/^gemini-2.5-(flash|pro)/.test(m) && !/-image(-preview)?$/.test(m)) || (/^gemini-3[.\d]*-(flash|pro)/.test(m));
+        const isThinkingConfigModel = m => isGemini4Model(m) || (/^gemini-2.5-(flash|pro)/.test(m) && !/-image(-preview)?$/.test(m)) || (/^gemini-3[.\d]*-(flash|pro)/.test(m));
         const isImageSizeModel = m => /^gemini-3/.test(m);
         // https://ai.google.dev/gemini-api/docs/latest-model#api-changes-and-parameter-updates
-        const noSamplingModel = /gemini-3\.[678]-flash|gemini-3\.5-flash-lite/.test(model);
+        const noSamplingModel = isGemini4 || /gemini-3\.[678]-flash|gemini-3\.5-flash-lite/.test(model);
 
         const noSearchModels = [
             'gemini-2.0-flash-lite',
@@ -548,6 +555,12 @@ async function sendMakerSuiteRequest(request, response) {
             delete generationConfig.topP;
             delete generationConfig.topK;
             delete generationConfig.candidateCount;
+        }
+
+        // Non-Interactions foreground segment limit for Gemini 4 Carbon / Argon
+        const gemini4UnaryLimit = stream ? 65536 : 32768;
+        if (/^gemini-4-(?:carbon|argon)(?:-|$)/.test(model) && generationConfig.maxOutputTokens > gemini4UnaryLimit) {
+            generationConfig.maxOutputTokens = gemini4UnaryLimit;
         }
 
         const enableImageModality = requestImages && imageGenerationModels.includes(model);
@@ -612,7 +625,7 @@ async function sendMakerSuiteRequest(request, response) {
             }
 
             if (typeof thinkingBudget === 'string' && thinkingBudget.length > 0) {
-                thinkingConfig.thinkingLevel = thinkingBudget;
+                thinkingConfig.thinkingLevel = isGemini4 ? thinkingBudget.toUpperCase() : thinkingBudget;
             }
 
             // Vertex doesn't allow mixing disabled thinking with includeThoughts
@@ -667,6 +680,95 @@ async function sendMakerSuiteRequest(request, response) {
         }
 
         return body;
+    }
+
+    const vertexRegion = request.body.vertexai_region || 'us-central1';
+    const useVertexInteractions = useVertexAi
+        && authType === 'full'
+        && isGemini4
+        && !request.body.reverse_proxy
+        && isVertexInteractionsSupportedRegion(vertexRegion)
+        && getConfigValue('gemini.vertexInteractions', true, 'boolean');
+
+    if (useVertexInteractions) {
+        try {
+            const serviceAccountJson = readSecret(request.user.directories, SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT, request.body.secret_id);
+            if (!serviceAccountJson) {
+                console.warn('Vertex AI Service Account JSON is missing.');
+                return response.status(400).send({ error: true });
+            }
+
+            let projectId;
+            try {
+                const serviceAccount = JSON.parse(serviceAccountJson);
+                projectId = getProjectIdFromServiceAccount(serviceAccount);
+            } catch (error) {
+                console.error('Failed to extract project ID from Service Account JSON:', error);
+                return response.status(400).send({ error: true });
+            }
+
+            const controller = new AbortController();
+            request.socket.removeAllListeners('close');
+            request.socket.on('close', function () {
+                controller.abort();
+            });
+
+            const enableThoughtSignatures = !!getConfigValue('gemini.thoughtSignatures', true, 'boolean');
+            const promptPlaceholder = getConfigValue('promptPlaceholder', 'Let\'s get started.');
+            const { payload, inputStepCount } = convertToInteractionsPayload({
+                messages: request.body.messages,
+                model,
+                useSystemPrompt: Boolean(request.body.use_sysprompt),
+                names: getPromptNames(request),
+                tools: request.body.tools,
+                toolChoice: request.body.tool_choice,
+                maxOutputTokens: request.body.max_tokens,
+                stopSequences: Array.isArray(request.body.stop) && request.body.stop.length > 0 ? request.body.stop : undefined,
+                seed: request.body.seed,
+                responseMimeType,
+                responseSchema,
+                reasoningEffort,
+                includeReasoning,
+                enableWebSearch,
+                enableThoughtSignatures,
+                promptPlaceholder,
+            });
+
+            console.debug(`${apiName} Interactions request:`, payload);
+
+            const getAuthHeader = async (forceRefresh = false) => {
+                if (!forceRefresh && authHeader) {
+                    return authHeader;
+                }
+                const refreshed = await getVertexAIAuth(request, { forceRefresh: true });
+                authHeader = refreshed.authHeader;
+                return authHeader;
+            };
+
+            return await executeVertexInteraction({
+                response,
+                projectId,
+                region: vertexRegion,
+                getAuthHeader,
+                payload,
+                inputStepCount,
+                stream,
+                includeReasoning,
+                abortSignal: controller.signal,
+            });
+        } catch (error) {
+            if (error?.name === 'AbortError') {
+                return;
+            }
+            console.error(`Error communicating with ${apiName} Interactions API:`, error);
+            if (!response.headersSent) {
+                return response.status(500).send({ error: true });
+            }
+            if (!response.writableEnded) {
+                return response.end();
+            }
+            return;
+        }
     }
 
     const body = getGeminiBody();
