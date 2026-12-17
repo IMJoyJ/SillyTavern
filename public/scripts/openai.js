@@ -2696,6 +2696,9 @@ export async function createGenerationParameters(settings, model, type, messages
         ? settings.custom_provider_state?.active?.provider?.id ?? null : null;
     // Tool/bias preparation can await; freeze a managed tuple before another selection can change it.
     if (settings === oai_settings && settings.chat_completion_source === chat_completion_sources.CUSTOM && settings.custom_provider_state?.active) settings = settingsForCustomRequest(settings, captureCurrentCustomConnection());
+    if (!model) {
+        model = getChatCompletionModel(settings);
+    }
     // HACK: Filter out null and non-object messages
     if (!Array.isArray(messages)) {
         throw new Error('messages must be an array');
@@ -5574,6 +5577,11 @@ async function onModelChange() {
     }
 
     if ($(this).is('#model_vertexai_select')) {
+        if (!value) {
+            console.debug('Null Vertex AI model selected. Ignoring.');
+            return;
+        }
+
         console.log('Vertex AI model changed to', value);
         oai_settings.vertexai_model = value;
     }

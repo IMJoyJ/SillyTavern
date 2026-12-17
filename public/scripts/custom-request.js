@@ -3,7 +3,7 @@ import { extractJsonFromData, extractMessageFromData, getGenerateUrl, getRequest
 import { getTextGenServer, createTextGenGenerationData, setting_names, textgenerationwebui_settings } from './textgen-settings.js';
 import { extractReasoningFromData } from './reasoning.js';
 import { formatInstructModeChat, formatInstructModePrompt, getInstructStoppingSequences } from './instruct-mode.js';
-import { getStreamingReply, tryParseStreamingError, createGenerationParameters, settingsToUpdate, oai_settings } from './openai.js';
+import { getStreamingReply, tryParseStreamingError, createGenerationParameters, getChatCompletionModel, settingsToUpdate, oai_settings } from './openai.js';
 import EventSourceStream from './sse-stream.js';
 import { settingsForCustomRequest } from './custom-providers.js';
 
@@ -564,6 +564,18 @@ export class ChatCompletionService {
             }
         }
 
+        if (!requestData.model && requestData.chat_completion_source) {
+            const resolvedModel = getChatCompletionModel({ ...oai_settings, chat_completion_source: requestData.chat_completion_source });
+            if (resolvedModel) {
+                requestData.model = resolvedModel;
+            }
+        }
+        if (requestData.chat_completion_source === 'vertexai') {
+            requestData.vertexai_auth_mode = requestData.vertexai_auth_mode || oai_settings.vertexai_auth_mode;
+            requestData.vertexai_region = requestData.vertexai_region || oai_settings.vertexai_region;
+            requestData.vertexai_express_project_id = requestData.vertexai_express_project_id ?? oai_settings.vertexai_express_project_id;
+        }
+
         return await this.sendRequest(requestData, extractData, signal);
     }
 
@@ -614,10 +626,14 @@ export class ChatCompletionService {
         }
 
         // Convert from settings to generation payload
-        const data = await createGenerationParameters(settings, overridePayload.model, 'quiet', overridePayload.messages);
+        const resolvedModel = overridePayload.model || getChatCompletionModel(settings);
+        const data = await createGenerationParameters(settings, resolvedModel, 'quiet', overridePayload.messages);
         const payload = data.generate_data;
 
-        // apply overrides
-        return this.createRequestData({ ...payload, ...overridePayload });
+        // apply overrides (skip undefined values and empty model so resolved defaults like payload.model are not clobbered)
+        const definedOverrides = Object.fromEntries(
+            Object.entries(overridePayload).filter(([key, value]) => value !== undefined && !(key === 'model' && value === '')),
+        );
+        return this.createRequestData({ ...payload, ...definedOverrides });
     }
 }

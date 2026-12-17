@@ -42,6 +42,7 @@ function createMockResponse() {
         writableEnded: false,
         body: null,
         chunks: [],
+        flushCount: 0,
         status(code) {
             this.statusCode = code;
             return this;
@@ -51,6 +52,9 @@ function createMockResponse() {
         },
         flushHeaders() {
             this.headersSent = true;
+        },
+        flush() {
+            this.flushCount++;
         },
         write(chunk) {
             this.headersSent = true;
@@ -634,6 +638,8 @@ describe('executeVertexInteraction', () => {
         expect(seenPostBody.background).toBe(true);
         expect(seenPostBody.store).toBe(true);
         expect(seenPostBody.generation_config.stream_function_call_arguments).toBe(true);
+        expect(res.headers['cache-control']).toContain('no-transform');
+        expect(res.flushCount).toBeGreaterThanOrEqual(4);
         expect(res.writableEnded).toBe(true);
 
         const dataEvents = res.chunks
@@ -723,5 +729,65 @@ describe('executeVertexInteraction', () => {
         expect(authRefreshCount).toBe(1);
         expect(res.statusCode).toBe(200);
         expect(res.writableEnded).toBe(true);
+    });
+
+    test('arguments_delta without prior step.start still streams partialArgs via fallback entry', async () => {
+        const res = createMockResponse();
+        const transport = {
+            request: jest.fn(async ({ method, path }) => {
+                if (method === 'GET' && path.endsWith('/interactions/int_no_start')) {
+                    return {
+                        status: 200,
+                        text: JSON.stringify({
+                            id: 'int_no_start',
+                            status: 'requires_action',
+                            steps: [
+                                { type: 'user_input', content: [{ type: 'text', text: 'in' }] },
+                                { type: 'function_call', id: 'c_late', name: 'emit_story', arguments: { body: 'Late delta' } },
+                            ],
+                        }),
+                    };
+                }
+                return { status: 404, text: '' };
+            }),
+            stream: jest.fn(async ({ onHeaders, onFrame }) => {
+                onHeaders?.(200);
+                onFrame({ event: 'interaction.created', id: '', data: JSON.stringify({ interaction: { id: 'int_no_start', status: 'in_progress' }, event_type: 'interaction.created' }) });
+                // Simulate arguments_delta arriving without an earlier step.start
+                onFrame({ event: 'step.delta', id: '', data: JSON.stringify({ index: 1, delta: { type: 'arguments_delta', arguments: '{"body":"Late delta"}' }, event_id: 'e_d1', event_type: 'step.delta' }) });
+                onFrame({ event: 'interaction.completed', id: '', data: JSON.stringify({ interaction: { status: 'requires_action' }, event_type: 'interaction.completed' }) });
+                return { status: 200 };
+            }),
+        };
+
+        await executeVertexInteraction({
+            response: res,
+            projectId: 'test-proj',
+            region: 'global',
+            getAuthHeader: async () => 'Bearer tok',
+            payload: {
+                model: 'gemini-4-carbon',
+                input: [{ type: 'user_input', content: [{ type: 'text', text: 'in' }] }],
+                tools: [{ type: 'function', name: 'emit_story' }],
+                background: true,
+                store: true,
+            },
+            inputStepCount: 1,
+            stream: true,
+            includeReasoning: false,
+            streamToolCallArguments: true,
+            abortSignal: new AbortController().signal,
+            transport,
+            timings: { pollInitialMs: 5, pollMaxMs: 10, sseHeartbeatMs: 60000, retryBaseDelayMs: 5 },
+        });
+
+        const fcParts = res.chunks
+            .filter(c => c.startsWith('data: '))
+            .map(c => JSON.parse(c.slice(6).trim()))
+            .flatMap(e => e.candidates?.[0]?.content?.parts || [])
+            .filter(p => p.functionCall);
+        const partial = fcParts.filter(p => typeof p.functionCall.partialArgs === 'string').map(p => p.functionCall.partialArgs).join('');
+        expect(partial).toBe('{"body":"Late delta"}');
+        expect(res.flushCount).toBeGreaterThanOrEqual(2);
     });
 });

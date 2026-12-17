@@ -998,6 +998,7 @@ async function performSseStream({ host, path, method = 'GET', headers, body = nu
             }
             const tail = decoder.decode();
             if (tail) processSseBuffer(state, tail);
+            if (state.buf.trim()) processSseBuffer(state, '\n\n');
             return { status: res.status };
         } catch (err) {
             if (/Client network socket disconnected before secure TLS|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(String(err?.message || err?.code || ''))) {
@@ -1100,6 +1101,7 @@ async function performSseStream({ host, path, method = 'GET', headers, body = nu
                 }
                 const tail = decoder.decode();
                 if (tail) processSseBuffer(sseState, tail);
+                if (sseState.buf.trim()) processSseBuffer(sseState, '\n\n');
                 finishResolve({ status });
             });
             req.on('close', () => {
@@ -1136,6 +1138,9 @@ const defaultTransport = {
 function writeGeminiSse(response, data) {
     if (!response.writableEnded) {
         response.write(`data: ${JSON.stringify(data)}\n\n`);
+        if (typeof response.flush === 'function') {
+            response.flush();
+        }
     }
 }
 
@@ -1330,7 +1335,9 @@ export async function executeVertexInteraction({
         sseHeadersStarted = true;
         response.statusCode = 200;
         response.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-        response.setHeader('Cache-Control', 'no-cache');
+        // `no-transform` disables Express's global compression() middleware (Brotli/gzip),
+        // which would otherwise buffer all SSE frames until response.end().
+        response.setHeader('Cache-Control', 'no-cache, no-transform');
         response.setHeader('Connection', 'keep-alive');
         response.setHeader('X-Accel-Buffering', 'no');
         if (typeof response.flushHeaders === 'function') {
@@ -1339,6 +1346,9 @@ export async function executeVertexInteraction({
         heartbeatTimer = setInterval(() => {
             if (!response.writableEnded && !abortSignal?.aborted) {
                 response.write(': keep-alive\n\n');
+                if (typeof response.flush === 'function') {
+                    response.flush();
+                }
             }
         }, sseHeartbeatMs);
     };
@@ -1383,11 +1393,12 @@ export async function executeVertexInteraction({
                 stepIndexToCallKey.set(obj.index, callKey);
                 let entry = streamedFunctionCallsByKey.get(callKey);
                 if (!entry) {
+                    const initialPartial = typeof obj.step?.arguments === 'string' ? obj.step.arguments : '';
                     entry = {
                         id: obj.step?.id || callKey,
                         name: obj.step?.name || 'unknown',
                         signature: typeof obj.step?.signature === 'string' ? obj.step.signature : '',
-                        argumentsBuffer: '',
+                        argumentsBuffer: initialPartial,
                     };
                     streamedFunctionCallsByKey.set(callKey, entry);
                     ensureSseHeadersStarted();
@@ -1399,7 +1410,7 @@ export async function executeVertexInteraction({
                                     functionCall: {
                                         id: entry.id,
                                         name: entry.name,
-                                        partialArgs: '',
+                                        partialArgs: initialPartial,
                                     },
                                     ...(entry.signature ? { thoughtSignature: entry.signature } : {}),
                                 }],
@@ -1436,26 +1447,41 @@ export async function executeVertexInteraction({
                     }],
                 });
             } else if ((delta.type === 'arguments_delta' || stepType === 'function_call') && typeof delta.arguments === 'string' && delta.arguments.length > 0) {
-                const callKey = stepIndexToCallKey.get(obj.index);
-                const entry = callKey ? streamedFunctionCallsByKey.get(callKey) : null;
-                if (entry) {
-                    entry.argumentsBuffer += delta.arguments;
-                    ensureSseHeadersStarted();
-                    writeGeminiSse(response, {
-                        candidates: [{
-                            content: {
-                                role: 'model',
-                                parts: [{
-                                    functionCall: {
-                                        id: entry.id,
-                                        name: entry.name,
-                                        partialArgs: delta.arguments,
-                                    },
-                                }],
-                            },
-                        }],
-                    });
+                let callKey = stepIndexToCallKey.get(obj.index);
+                let entry = callKey ? streamedFunctionCallsByKey.get(callKey) : null;
+                if (!entry && streamedFunctionCallsByKey.size === 1) {
+                    const [onlyKey, onlyEntry] = streamedFunctionCallsByKey.entries().next().value;
+                    callKey = onlyKey;
+                    entry = onlyEntry;
+                    stepIndexToCallKey.set(obj.index, callKey);
                 }
+                if (!entry) {
+                    callKey = obj.step?.id || delta.id || `step_${obj.index}`;
+                    entry = {
+                        id: callKey,
+                        name: obj.step?.name || delta.name || 'unknown',
+                        signature: typeof obj.step?.signature === 'string' ? obj.step.signature : '',
+                        argumentsBuffer: '',
+                    };
+                    stepIndexToCallKey.set(obj.index, callKey);
+                    streamedFunctionCallsByKey.set(callKey, entry);
+                }
+                entry.argumentsBuffer += delta.arguments;
+                ensureSseHeadersStarted();
+                writeGeminiSse(response, {
+                    candidates: [{
+                        content: {
+                            role: 'model',
+                            parts: [{
+                                functionCall: {
+                                    id: entry.id,
+                                    name: entry.name,
+                                    partialArgs: delta.arguments,
+                                },
+                            }],
+                        },
+                    }],
+                });
             }
         } else if (obj.event_type === 'interaction.completed' || obj.event_type === 'interaction.failed') {
             streamCompletedEvent = obj.interaction || { status: obj.event_type === 'interaction.failed' ? 'failed' : 'completed' };
