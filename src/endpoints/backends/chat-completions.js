@@ -714,6 +714,7 @@ async function sendMakerSuiteRequest(request, response) {
             });
 
             const enableThoughtSignatures = !!getConfigValue('gemini.thoughtSignatures', true, 'boolean');
+            const streamToolCallArguments = getConfigValue('gemini.streamToolCallArguments', true, 'boolean');
             const promptPlaceholder = getConfigValue('promptPlaceholder', 'Let\'s get started.');
             const { payload, inputStepCount } = convertToInteractionsPayload({
                 messages: request.body.messages,
@@ -722,6 +723,7 @@ async function sendMakerSuiteRequest(request, response) {
                 names: getPromptNames(request),
                 tools: request.body.tools,
                 toolChoice: request.body.tool_choice,
+                toolConfig: request.body.toolConfig,
                 maxOutputTokens: request.body.max_tokens,
                 stopSequences: Array.isArray(request.body.stop) && request.body.stop.length > 0 ? request.body.stop : undefined,
                 seed: request.body.seed,
@@ -754,6 +756,7 @@ async function sendMakerSuiteRequest(request, response) {
                 inputStepCount,
                 stream,
                 includeReasoning,
+                streamToolCallArguments,
                 abortSignal: controller.signal,
             });
         } catch (error) {

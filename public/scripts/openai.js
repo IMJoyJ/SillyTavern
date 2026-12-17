@@ -3194,6 +3194,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null } =
                 }
 
                 ToolManager.parseToolCalls(toolCalls, parsed, state.toolSignatures);
+                state.streamingToolCalls = toolCalls;
 
                 yield { text, swipes: swipes, logprobs: parseChatCompletionLogprobs(parsed), toolCalls: toolCalls, state: state };
             }

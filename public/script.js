@@ -280,6 +280,7 @@ import { getSystemMessageByType, initSystemMessages, SAFETY_CHAT, sendSystemMess
 import { event_types, eventSource } from './scripts/events.js';
 import { initAccessibility } from './scripts/a11y.js';
 import { applyStreamFadeIn } from './scripts/util/stream-fadein.js';
+import { createToolCallStreamPreviewer, resolveOutputPreprocessingSettings } from './scripts/tool-call-stream-preview.js';
 import { initDomHandlers } from './scripts/dom-handlers.js';
 import { SimpleMutex } from './scripts/util/SimpleMutex.js';
 import { AudioPlayer } from './scripts/audio-player.js';
@@ -3587,6 +3588,9 @@ class StreamingProcessor {
         this.images = [];
         /** @type {string?} */
         this.reasoningSignature = null;
+        /** @type {{ format: (streamingToolCalls: any) => Promise<string> } | null | undefined} */
+        this.toolCallPreviewer = undefined;
+        this.toolPreviewText = '';
     }
 
     /**
@@ -3609,7 +3613,7 @@ class StreamingProcessor {
 
     #updateMessageBlockVisibility() {
         if (this.messageDom instanceof HTMLElement && Array.isArray(this.toolCalls) && this.toolCalls.length > 0) {
-            const shouldHide = ['', '...'].includes(this.result) && !this.reasoningHandler.reasoning;
+            const shouldHide = ['', '...'].includes(this.result) && !this.toolPreviewText && !this.reasoningHandler.reasoning;
             this.messageDom.classList.toggle('displayNone', shouldHide);
         }
     }
@@ -3890,11 +3894,40 @@ class StreamingProcessor {
             scrollLock = false;
         }
 
+        const initialMessageText = this.type !== 'impersonate' && this.messageId >= 0 && chat[this.messageId]
+            ? chat[this.messageId].mes
+            : null;
+
         // Stopping strings are expensive to calculate, especially with macros enabled. To remove stopping strings
         // when streaming, we cache the result of getStoppingStrings instead of calling it once per token.
         const isImpersonate = this.type == 'impersonate';
         const isContinue = this.type == 'continue';
         this.stoppingStrings = getStoppingStrings(isImpersonate, isContinue, main_api);
+
+        const getOrCreateToolPreviewer = () => {
+            if (this.toolCallPreviewer !== undefined) {
+                return this.toolCallPreviewer;
+            }
+            if (!this.__spresetOutputPreprocessingActive) {
+                this.toolCallPreviewer = null;
+                return null;
+            }
+            const outputPreprocessing = resolveOutputPreprocessingSettings(oai_settings);
+            this.toolCallPreviewer = createToolCallStreamPreviewer(outputPreprocessing, {
+                provider: {
+                    source: oai_settings?.chat_completion_source || '',
+                    model: getChatCompletionModel(oai_settings) || '',
+                },
+            });
+            return this.toolCallPreviewer;
+        };
+
+        const preservePreviewOnAbort = () => {
+            if (!this.result && this.toolPreviewText) {
+                this.result = this.toolPreviewText;
+            }
+            return this.result;
+        };
 
         try {
             const sw = new Stopwatch(1000 / power_user.streaming_fps);
@@ -3906,7 +3939,7 @@ class StreamingProcessor {
                     this.timeToFirstToken = now - this.createdAt.getTime();
                 }
                 if (this.isStopped || this.abortController.signal.aborted) {
-                    return this.result;
+                    return preservePreviewOnAbort();
                 }
 
                 this.toolCalls = toolCalls;
@@ -3919,8 +3952,23 @@ class StreamingProcessor {
                 this.reasoningHandler.updateReasoning(this.messageId, state?.reasoning);
                 this.images = state?.images ?? [];
                 this.reasoningSignature = state?.signature ?? null;
-                await eventSource.emit(event_types.STREAM_TOKEN_RECEIVED, text);
-                await sw.tick(async () => await this.onProgressStreaming(this.messageId, this.continueMessage + text));
+
+                let displayText = text;
+                if (text) {
+                    this.toolPreviewText = '';
+                } else if (state?.streamingToolCalls) {
+                    const previewer = getOrCreateToolPreviewer();
+                    if (previewer) {
+                        const previewText = await previewer.format(state.streamingToolCalls);
+                        if (previewText) {
+                            this.toolPreviewText = previewText;
+                            displayText = previewText;
+                        }
+                    }
+                }
+
+                await eventSource.emit(event_types.STREAM_TOKEN_RECEIVED, displayText);
+                await sw.tick(async () => await this.onProgressStreaming(this.messageId, this.continueMessage + displayText));
             }
             const seconds = (timestamps[timestamps.length - 1] - timestamps[0]) / 1000;
             console.warn(`Stream stats: ${timestamps.length} tokens, ${seconds.toFixed(2)} seconds, rate: ${Number(timestamps.length / seconds).toFixed(2)} TPS`);
@@ -3930,8 +3978,15 @@ class StreamingProcessor {
                 console.error(err);
                 this.onErrorStreaming();
             }
-            return this.result;
+            return preservePreviewOnAbort();
         }
+
+        // If stream ended normally without consumed text (e.g., an external tool call passed through
+        // to ToolManager), restore the initial placeholder so shouldDeleteMessage behaves identically.
+        if (!this.result && this.toolPreviewText && initialMessageText !== null && chat[this.messageId]) {
+            chat[this.messageId].mes = initialMessageText;
+        }
+        this.toolPreviewText = '';
 
         this.isFinished = true;
         return this.result;

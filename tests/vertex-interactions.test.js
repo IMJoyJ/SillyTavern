@@ -523,4 +523,205 @@ describe('executeVertexInteraction', () => {
 
         expect(res.body.error?.message).toContain('incomplete');
     });
+
+    test('convertToInteractionsPayload respects toolConfig.functionCallingConfig.allowedFunctionNames on required toolChoice', () => {
+        const { payload } = convertToInteractionsPayload({
+            messages: [{ role: 'user', content: 'Go' }],
+            model: 'gemini-4-carbon',
+            useSystemPrompt: false,
+            names: { userName: 'User', charName: 'Char', startsWithGroupName: () => false },
+            tools: [
+                { type: 'function', function: { name: 'primary_reply', parameters: { type: 'object', properties: { body: { type: 'string' } } } } },
+                { type: 'function', function: { name: 'context', parameters: { type: 'object', properties: { query: { type: 'string' } } } } },
+            ],
+            toolChoice: 'required',
+            toolConfig: {
+                functionCallingConfig: {
+                    mode: 'ANY',
+                    allowedFunctionNames: ['primary_reply', 'undeclared_tool'],
+                },
+            },
+            reasoningEffort: 'low',
+            includeReasoning: true,
+        });
+
+        expect(payload.generation_config.tool_choice).toEqual({
+            allowed_tools: {
+                mode: 'any',
+                tools: ['primary_reply'],
+            },
+        });
+    });
+
+    test('streaming with tools uses POST ?alt=sse, streams partialArgs across bumped-index reconnects, and reconciles final args', async () => {
+        const res = createMockResponse();
+        let streamAttempt = 0;
+        let seenPostBody = null;
+
+        const transport = {
+            request: jest.fn(async ({ method, path }) => {
+                if (method === 'GET' && path.endsWith('/interactions/int_fc_stream')) {
+                    if (streamAttempt === 1) {
+                        return { status: 200, text: JSON.stringify({ id: 'int_fc_stream', status: 'in_progress' }) };
+                    }
+                    return {
+                        status: 200,
+                        text: JSON.stringify({
+                            id: 'int_fc_stream',
+                            status: 'requires_action',
+                            usage: { total_tokens: 900 },
+                            steps: [
+                                { type: 'user_input', content: [{ type: 'text', text: 'in' }] },
+                                { type: 'thought', signature: 'sig_fc_live', summary: [{ type: 'text', text: 'Thinking...' }] },
+                                { type: 'function_call', id: 'call_abc', name: 'emit_story', arguments: { body: 'Part 1 Part 2' } },
+                            ],
+                        }),
+                    };
+                }
+                return { status: 404, text: '' };
+            }),
+            stream: jest.fn(async ({ method, path, body, onHeaders, onFrame }) => {
+                streamAttempt++;
+                if (streamAttempt === 1) {
+                    expect(method).toBe('POST');
+                    expect(path).toContain('?alt=sse');
+                    seenPostBody = JSON.parse(body);
+                    onHeaders?.(200);
+                    onFrame({ event: 'interaction.created', id: '', data: JSON.stringify({ interaction: { id: 'int_fc_stream', status: 'in_progress' }, event_type: 'interaction.created' }) });
+                    onFrame({ event: 'step.start', id: '', data: JSON.stringify({ index: 0, step: { type: 'thought' }, event_type: 'step.start' }) });
+                    onFrame({ event: 'step.delta', id: '', data: JSON.stringify({ index: 0, delta: { type: 'thought_summary', content: { text: 'Thinking...' } }, event_id: 'e_t1', event_type: 'step.delta' }) });
+                    onFrame({ event: 'step.start', id: '', data: JSON.stringify({ index: 1, step: { id: 'call_abc', type: 'function_call', name: 'emit_story', signature: 'sig_fc_live', arguments: {} }, event_type: 'step.start' }) });
+                    onFrame({ event: 'step.delta', id: '', data: JSON.stringify({ index: 1, delta: { type: 'arguments_delta', arguments: '{"body":"Part 1 ' }, event_id: 'e_a1', event_type: 'step.delta' }) });
+                    const err = new Error('socket hang up');
+                    err.code = 'ECONNRESET';
+                    throw err;
+                }
+                expect(method).toBe('GET');
+                expect(path).toContain('/interactions/int_fc_stream?stream=true&alt=sse&last_event_id=e_a1');
+                // Simulate Vertex bumping step index from 1 -> 2 while reusing the same step.id on resume
+                onFrame({ event: 'step.start', id: '', data: JSON.stringify({ index: 2, step: { id: 'call_abc', type: 'function_call', name: 'emit_story', arguments: {} }, event_type: 'step.start' }) });
+                // Duplicate event_id should be ignored
+                onFrame({ event: 'step.delta', id: '', data: JSON.stringify({ index: 2, delta: { type: 'arguments_delta', arguments: '{"body":"Part 1 ' }, event_id: 'e_a1', event_type: 'step.delta' }) });
+                onFrame({ event: 'step.delta', id: '', data: JSON.stringify({ index: 2, delta: { type: 'arguments_delta', arguments: 'Part 2"}' }, event_id: 'e_a2', event_type: 'step.delta' }) });
+                onFrame({ event: 'interaction.completed', id: '', data: JSON.stringify({ interaction: { status: 'requires_action' }, event_type: 'interaction.completed' }) });
+                return { status: 200 };
+            }),
+        };
+
+        await executeVertexInteraction({
+            response: res,
+            projectId: 'test-proj',
+            region: 'global',
+            getAuthHeader: async () => 'Bearer tok',
+            payload: {
+                model: 'gemini-4-carbon',
+                input: [{ type: 'user_input', content: [{ type: 'text', text: 'in' }] }],
+                tools: [{ type: 'function', name: 'emit_story', parameters: { type: 'object', properties: { body: { type: 'string' } } } }],
+                generation_config: { thinking_level: 'high', thinking_summaries: 'auto' },
+                background: true,
+                store: true,
+            },
+            inputStepCount: 1,
+            stream: true,
+            includeReasoning: true,
+            streamToolCallArguments: true,
+            abortSignal: new AbortController().signal,
+            transport,
+            timings: { pollInitialMs: 5, pollMaxMs: 10, sseHeartbeatMs: 60000, retryBaseDelayMs: 5 },
+        });
+
+        expect(seenPostBody.stream).toBe(true);
+        expect(seenPostBody.background).toBe(true);
+        expect(seenPostBody.store).toBe(true);
+        expect(seenPostBody.generation_config.stream_function_call_arguments).toBe(true);
+        expect(res.writableEnded).toBe(true);
+
+        const dataEvents = res.chunks
+            .filter(c => c.startsWith('data: '))
+            .map(c => JSON.parse(c.slice(6).trim()));
+
+        const fcParts = dataEvents
+            .flatMap(e => e.candidates?.[0]?.content?.parts || [])
+            .filter(p => p.functionCall);
+
+        const partialChunks = fcParts
+            .filter(p => typeof p.functionCall.partialArgs === 'string')
+            .map(p => p.functionCall.partialArgs);
+        expect(partialChunks.join('')).toBe('{"body":"Part 1 Part 2"}');
+
+        const finalFc = fcParts.find(p => p.functionCall.args !== undefined);
+        expect(finalFc).toEqual({
+            functionCall: { id: 'call_abc', name: 'emit_story', args: { body: 'Part 1 Part 2' } },
+            thoughtSignature: 'sig_fc_live',
+        });
+    });
+
+    test('streaming create retries on pre-send connection error and 401 before flushing SSE headers', async () => {
+        const res = createMockResponse();
+        let authRefreshCount = 0;
+        let streamAttempt = 0;
+
+        const transport = {
+            request: jest.fn(async ({ method, path }) => {
+                if (method === 'GET' && path.endsWith('/interactions/int_retry_ok')) {
+                    return {
+                        status: 200,
+                        text: JSON.stringify({
+                            id: 'int_retry_ok',
+                            status: 'requires_action',
+                            steps: [
+                                { type: 'user_input', content: [{ type: 'text', text: 'in' }] },
+                                { type: 'function_call', id: 'c_ok', name: 'reply', arguments: { text: 'Hi' } },
+                            ],
+                        }),
+                    };
+                }
+                return { status: 404, text: '' };
+            }),
+            stream: jest.fn(async ({ onHeaders, onFrame }) => {
+                streamAttempt++;
+                if (streamAttempt === 1) {
+                    const err = new Error('preflight ping failed');
+                    err.isPreSendConnectionError = true;
+                    throw err;
+                }
+                if (streamAttempt === 2) {
+                    return { status: 401, errorText: 'Unauthorized' };
+                }
+                onHeaders?.(200);
+                onFrame({ event: 'interaction.created', id: '', data: JSON.stringify({ interaction: { id: 'int_retry_ok', status: 'in_progress' }, event_type: 'interaction.created' }) });
+                onFrame({ event: 'interaction.completed', id: '', data: JSON.stringify({ interaction: { status: 'requires_action' }, event_type: 'interaction.completed' }) });
+                return { status: 200 };
+            }),
+        };
+
+        await executeVertexInteraction({
+            response: res,
+            projectId: 'test-proj',
+            region: 'global',
+            getAuthHeader: async (forceRefresh) => {
+                if (forceRefresh) authRefreshCount++;
+                return `Bearer tok_${authRefreshCount}`;
+            },
+            payload: {
+                model: 'gemini-4-carbon',
+                input: [{ type: 'user_input', content: [{ type: 'text', text: 'in' }] }],
+                tools: [{ type: 'function', name: 'reply' }],
+                background: true,
+                store: true,
+            },
+            inputStepCount: 1,
+            stream: true,
+            includeReasoning: false,
+            streamToolCallArguments: true,
+            abortSignal: new AbortController().signal,
+            transport,
+            timings: { pollInitialMs: 5, pollMaxMs: 10, sseHeartbeatMs: 60000, retryBaseDelayMs: 5 },
+        });
+
+        expect(streamAttempt).toBe(3);
+        expect(authRefreshCount).toBe(1);
+        expect(res.statusCode).toBe(200);
+        expect(res.writableEnded).toBe(true);
+    });
 });

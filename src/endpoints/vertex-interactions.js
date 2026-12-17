@@ -150,6 +150,7 @@ function pushUserInputStep(steps, contentItems) {
  * @param {object} options.names Prompt names helper ({ userName, charName, startsWithGroupName })
  * @param {object[]} [options.tools] OpenAI-format tools array
  * @param {any} [options.toolChoice] OpenAI-format tool_choice
+ * @param {object} [options.toolConfig] Optional Gemini toolConfig (e.g. functionCallingConfig.allowedFunctionNames)
  * @param {number} [options.maxOutputTokens] Maximum output tokens
  * @param {string[]} [options.stopSequences] Stop sequences
  * @param {number} [options.seed] Random seed
@@ -169,6 +170,7 @@ export function convertToInteractionsPayload({
     names,
     tools = [],
     toolChoice = undefined,
+    toolConfig = undefined,
     maxOutputTokens = undefined,
     stopSequences = undefined,
     seed = undefined,
@@ -375,6 +377,7 @@ export function convertToInteractionsPayload({
 
     // Build tools array
     const interactionTools = [];
+    const declaredFunctionNames = new Set();
     let hasFunctionTools = false;
     if (Array.isArray(tools) && tools.length > 0) {
         const customTools = [];
@@ -393,6 +396,9 @@ export function convertToInteractionsPayload({
                     ...(fn.description ? { description: fn.description } : {}),
                     ...(fn.parameters ? { parameters: fn.parameters } : {}),
                 });
+                if (typeof fn.name === 'string' && fn.name) {
+                    declaredFunctionNames.add(fn.name);
+                }
                 hasFunctionTools = true;
             } else if (tool?.type && tool[tool.type]) {
                 customTools.push({ type: tool.type, ...tool[tool.type] });
@@ -430,13 +436,20 @@ export function convertToInteractionsPayload({
     }
 
     if (hasFunctionTools && toolChoice !== undefined) {
+        const allowedFromConfig = Array.isArray(toolConfig?.functionCallingConfig?.allowedFunctionNames)
+            ? toolConfig.functionCallingConfig.allowedFunctionNames.filter(name => typeof name === 'string' && declaredFunctionNames.has(name))
+            : [];
+
         if (typeof toolChoice === 'string') {
             switch (toolChoice) {
                 case 'none':
                     generationConfig.tool_choice = 'none';
                     break;
                 case 'required':
-                    generationConfig.tool_choice = 'any';
+                case 'any':
+                    generationConfig.tool_choice = allowedFromConfig.length > 0
+                        ? { allowed_tools: { mode: 'any', tools: allowedFromConfig } }
+                        : 'any';
                     break;
                 case 'auto':
                     generationConfig.tool_choice = 'auto';
@@ -501,6 +514,7 @@ export function extractInteractionOutput(interaction, inputStepCount = 0, includ
     const textParts = [];
     const inlineDataParts = [];
     const functionCallParts = [];
+    const functionCallIds = [];
 
     for (const step of outputSteps) {
         if (!step || typeof step !== 'object') {
@@ -544,7 +558,11 @@ export function extractInteractionOutput(interaction, inputStepCount = 0, includ
             }
             flushStepText();
         } else if (step.type === 'function_call') {
+            if (!thoughtSignature && typeof step.signature === 'string' && step.signature.length > 0) {
+                thoughtSignature = step.signature;
+            }
             const args = normalizeArgumentsObject(step.arguments);
+            functionCallIds.push(typeof step.id === 'string' ? step.id : '');
             functionCallParts.push({
                 functionCall: {
                     name: step.name || 'unknown',
@@ -581,6 +599,7 @@ export function extractInteractionOutput(interaction, inputStepCount = 0, includ
         thoughtText,
         thoughtSignature,
         functionCallParts,
+        functionCallIds,
         textParts,
         inlineDataParts,
     };
@@ -901,18 +920,22 @@ async function performShortRequest({ host, path, method, headers, body = null, t
 }
 
 /**
- * Opens an SSE stream for GET /interactions/{id}?stream=true&alt=sse and invokes onFrame for each SSE frame.
+ * Opens an SSE stream (POST /interactions?alt=sse or GET /interactions/{id}?stream=true&alt=sse)
+ * and invokes onFrame for each SSE frame.
  * Cycles gracefully on idle timeout or connection drop so the caller can poll/reconnect cleanly.
  * @param {object} options Stream options
  * @param {string} options.host Target hostname
  * @param {string} options.path SSE request path
+ * @param {string} [options.method='GET'] HTTP method
  * @param {Record<string, string>} options.headers HTTP headers
+ * @param {string|null} [options.body=null] Optional JSON request body (for POST ?alt=sse)
  * @param {number} [options.idleCycleMs] Max silence before gracefully cycling the stream
  * @param {AbortSignal} [options.abortSignal] Client abort signal
+ * @param {(status: number) => void} [options.onHeaders] Optional callback fired once HTTP 200 headers arrive
  * @param {(frame: { event: string, id: string, data: string }) => void} options.onFrame Frame callback
  * @returns {Promise<{ status: number, errorText?: string }>} Stream result
  */
-async function performSseStream({ host, path, headers, idleCycleMs = SSE_IDLE_CYCLE_MS, abortSignal = null, onFrame }) {
+async function performSseStream({ host, path, method = 'GET', headers, body = null, idleCycleMs = SSE_IDLE_CYCLE_MS, abortSignal = null, onHeaders = null, onFrame }) {
     if (abortSignal?.aborted) {
         const err = new Error('Request aborted by client');
         err.name = 'AbortError';
@@ -956,8 +979,9 @@ async function performSseStream({ host, path, headers, idleCycleMs = SSE_IDLE_CY
         abortSignal?.addEventListener('abort', onExternalAbort, { once: true });
         try {
             const res = await fetch(`https://${host}${path}`, {
-                method: 'GET',
+                method,
                 headers,
+                ...(body !== null ? { body } : {}),
                 signal: ac.signal,
             });
             bumpIdle();
@@ -965,6 +989,7 @@ async function performSseStream({ host, path, headers, idleCycleMs = SSE_IDLE_CY
                 const errorText = await res.text();
                 return { status: res.status, errorText };
             }
+            onHeaders?.(res.status);
             const decoder = new TextDecoder('utf-8');
             const state = { buf: '' };
             for await (const chunk of res.body) {
@@ -974,6 +999,11 @@ async function performSseStream({ host, path, headers, idleCycleMs = SSE_IDLE_CY
             const tail = decoder.decode();
             if (tail) processSseBuffer(state, tail);
             return { status: res.status };
+        } catch (err) {
+            if (/Client network socket disconnected before secure TLS|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(String(err?.message || err?.code || ''))) {
+                err.isPreSendConnectionError = true;
+            }
+            throw err;
         } finally {
             clearTimeout(idleTimer);
             abortSignal?.removeEventListener('abort', onExternalAbort);
@@ -995,7 +1025,7 @@ async function performSseStream({ host, path, headers, idleCycleMs = SSE_IDLE_CY
     try {
         return await new Promise((resolve, reject) => {
             let settled = false;
-            const h2Headers = { ':method': 'GET', ':path': path };
+            const h2Headers = { ':method': method, ':path': path };
             for (const [k, v] of Object.entries(headers)) {
                 h2Headers[k.toLowerCase()] = v;
             }
@@ -1052,6 +1082,9 @@ async function performSseStream({ host, path, headers, idleCycleMs = SSE_IDLE_CY
             req.on('response', (resHeaders) => {
                 status = Number(resHeaders[':status'] || 0);
                 bumpIdle();
+                if (status === 200) {
+                    onHeaders?.(status);
+                }
             });
             req.on('data', (chunk) => {
                 bumpIdle();
@@ -1075,7 +1108,11 @@ async function performSseStream({ host, path, headers, idleCycleMs = SSE_IDLE_CY
                 }
             });
             req.on('error', (err) => finishReject(err));
-            req.end();
+            if (body !== null) {
+                req.end(body);
+            } else {
+                req.end();
+            }
         });
     } finally {
         clearInterval(pingTimer);
@@ -1136,6 +1173,7 @@ function getUnsentSuffix(finalText, emittedText) {
  * @param {number} options.inputStepCount Number of input steps in payload.input
  * @param {boolean} options.stream Whether the client requested SSE streaming
  * @param {boolean} options.includeReasoning Whether reasoning/thoughts should be included
+ * @param {boolean} [options.streamToolCallArguments=true] Stream incremental function call arguments via POST ?alt=sse when tools are present
  * @param {AbortSignal} options.abortSignal Abort signal linked to client disconnect
  * @param {{ request: typeof performShortRequest, stream: typeof performSseStream }} [options.transport] Optional transport override for tests
  * @param {object} [options.timings] Optional timing overrides for tests
@@ -1150,6 +1188,7 @@ export async function executeVertexInteraction({
     inputStepCount,
     stream,
     includeReasoning,
+    streamToolCallArguments = true,
     abortSignal,
     transport = defaultTransport,
     timings = {},
@@ -1243,59 +1282,17 @@ export async function executeVertexInteraction({
         throw lastError || new Error(`${apiName} Interactions ${method} failed`);
     }
 
-    // Step 1: Create background interaction (only retry on pre-send connection/TLS/preflight-PING errors or 401 to avoid duplicate billing)
-    const bodyStr = JSON.stringify(payload);
-    let createRes = null;
-    for (let attempt = 1; attempt <= MAX_CREATE_CONNECT_RETRIES; attempt++) {
-        try {
-            const res = await transport.request({
-                host,
-                path: basePath,
-                method: 'POST',
-                headers: makeHeaders(),
-                body: bodyStr,
-                timeoutMs: createRequestTimeoutMs,
-                abortSignal,
-            });
-            if (res.status === 401 && attempt < MAX_CREATE_CONNECT_RETRIES) {
-                currentAuthHeader = await getAuthHeader(true);
-                continue;
-            }
-            createRes = res;
-            break;
-        } catch (err) {
-            if (err?.name === 'AbortError' || !err?.isPreSendConnectionError || attempt === MAX_CREATE_CONNECT_RETRIES) {
-                throw err;
-            }
-            console.warn(`${apiName} Interactions create pre-send connection error (attempt ${attempt}/${MAX_CREATE_CONNECT_RETRIES}): ${err.message}`);
-            await delay(retryBaseDelayMs * attempt);
-        }
-    }
+    const isTerminalStatus = (status) => ['completed', 'requires_action', 'incomplete', 'failed', 'cancelled', 'canceled'].includes(status);
+    const isFailedOrCancelledStatus = (status) => ['failed', 'cancelled', 'canceled'].includes(status);
 
-    if (!createRes || (createRes.status !== 200 && createRes.status !== 201)) {
-        const status = createRes?.status || 500;
-        const errorText = createRes?.text || 'Failed to create Vertex AI interaction';
-        console.warn(`${apiName} Interactions API returned error: ${status} ${errorText}`);
-        if (stream) {
-            response.statusCode = status === 401 ? 400 : status;
-            return response.end(errorText, 'utf-8');
-        }
-        const errorJson = tryParse(errorText) ?? { error: true };
-        return response.status(500).send(errorJson);
-    }
+    const hasFunctionTools = Array.isArray(payload?.tools) && payload.tools.some(t => t?.type === 'function');
+    const useStreamingCreate = Boolean(stream && hasFunctionTools && streamToolCallArguments);
 
-    const created = JSON.parse(createRes.text);
-    const interactionId = created.id;
-    if (!interactionId) {
-        throw new Error(`${apiName} Interactions API did not return an interaction ID`);
-    }
-
-    console.info(`${apiName} background interaction created: ${interactionId} (model=${payload.model}, stream=${stream})`);
-
-    // Cancel background job on Vertex AI if user aborts generation
+    let interactionId = '';
     let isFinished = false;
+    let cancelListenerAttached = false;
     const cancelInteraction = () => {
-        if (isFinished) {
+        if (isFinished || !interactionId) {
             return;
         }
         console.info(`${apiName} client disconnected; cancelling background interaction ${interactionId}`);
@@ -1307,12 +1304,282 @@ export async function executeVertexInteraction({
             console.debug(`${apiName} failed to cancel interaction ${interactionId}: ${err.message}`);
         });
     };
-    abortSignal?.addEventListener('abort', cancelInteraction, { once: true });
 
-    const isTerminalStatus = (status) => ['completed', 'requires_action', 'incomplete', 'failed', 'cancelled', 'canceled'].includes(status);
-    const isFailedOrCancelledStatus = (status) => ['failed', 'cancelled', 'canceled'].includes(status);
+    const registerInteractionId = (id, createdVia) => {
+        if (!id || interactionId) {
+            return;
+        }
+        interactionId = id;
+        console.info(`${apiName} background interaction created: ${interactionId} (model=${payload.model}, stream=${stream}${createdVia ? `, ${createdVia}` : ''})`);
+        if (abortSignal?.aborted) {
+            cancelInteraction();
+        } else if (abortSignal && !cancelListenerAttached) {
+            cancelListenerAttached = true;
+            abortSignal.addEventListener('abort', cancelInteraction, { once: true });
+        }
+    };
+
+    let created = null;
+    let heartbeatTimer = null;
+    let sseHeadersStarted = false;
+
+    const ensureSseHeadersStarted = () => {
+        if (sseHeadersStarted) {
+            return;
+        }
+        sseHeadersStarted = true;
+        response.statusCode = 200;
+        response.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        response.setHeader('Cache-Control', 'no-cache');
+        response.setHeader('Connection', 'keep-alive');
+        response.setHeader('X-Accel-Buffering', 'no');
+        if (typeof response.flushHeaders === 'function') {
+            response.flushHeaders();
+        }
+        heartbeatTimer = setInterval(() => {
+            if (!response.writableEnded && !abortSignal?.aborted) {
+                response.write(': keep-alive\n\n');
+            }
+        }, sseHeartbeatMs);
+    };
+
+    let lastEventId = '';
+    const seenEventIds = new Set();
+    let emittedThought = '';
+    let emittedText = '';
+    const stepTypesByIndex = new Map();
+    const stepIndexToCallKey = new Map();
+    const streamedFunctionCallsByKey = new Map();
+    let streamCompletedEvent = null;
+
+    const handleSseFrame = ({ id, data }) => {
+        if (id) {
+            lastEventId = id;
+        }
+        if (!data || data === '[DONE]') {
+            return;
+        }
+        let obj;
+        try {
+            obj = JSON.parse(data);
+        } catch {
+            return;
+        }
+        if (obj.event_id) {
+            if (seenEventIds.has(obj.event_id)) {
+                return;
+            }
+            seenEventIds.add(obj.event_id);
+            lastEventId = obj.event_id;
+        }
+        if (!interactionId && obj.interaction?.id) {
+            registerInteractionId(obj.interaction.id, 'stream_function_call_arguments=true');
+        }
+        if (obj.event_type === 'step.start') {
+            const stepType = obj.step?.type || '';
+            stepTypesByIndex.set(obj.index, stepType);
+            if (stepType === 'function_call') {
+                const callKey = obj.step?.id || `step_${obj.index}`;
+                stepIndexToCallKey.set(obj.index, callKey);
+                let entry = streamedFunctionCallsByKey.get(callKey);
+                if (!entry) {
+                    entry = {
+                        id: obj.step?.id || callKey,
+                        name: obj.step?.name || 'unknown',
+                        signature: typeof obj.step?.signature === 'string' ? obj.step.signature : '',
+                        argumentsBuffer: '',
+                    };
+                    streamedFunctionCallsByKey.set(callKey, entry);
+                    ensureSseHeadersStarted();
+                    writeGeminiSse(response, {
+                        candidates: [{
+                            content: {
+                                role: 'model',
+                                parts: [{
+                                    functionCall: {
+                                        id: entry.id,
+                                        name: entry.name,
+                                        partialArgs: '',
+                                    },
+                                    ...(entry.signature ? { thoughtSignature: entry.signature } : {}),
+                                }],
+                            },
+                        }],
+                    });
+                } else if (typeof obj.step?.signature === 'string' && obj.step.signature && !entry.signature) {
+                    entry.signature = obj.step.signature;
+                }
+            }
+        } else if (obj.event_type === 'step.delta') {
+            const delta = obj.delta || {};
+            const stepType = stepTypesByIndex.get(obj.index);
+            if (includeReasoning && (delta.type === 'thought_summary' || stepType === 'thought') && typeof delta.content?.text === 'string' && delta.content.text.length > 0) {
+                emittedThought += delta.content.text;
+                ensureSseHeadersStarted();
+                writeGeminiSse(response, {
+                    candidates: [{
+                        content: {
+                            role: 'model',
+                            parts: [{ thought: true, text: delta.content.text }],
+                        },
+                    }],
+                });
+            } else if ((delta.type === 'text' || stepType === 'model_output') && typeof delta.text === 'string' && delta.text.length > 0) {
+                emittedText += delta.text;
+                ensureSseHeadersStarted();
+                writeGeminiSse(response, {
+                    candidates: [{
+                        content: {
+                            role: 'model',
+                            parts: [{ text: delta.text }],
+                        },
+                    }],
+                });
+            } else if ((delta.type === 'arguments_delta' || stepType === 'function_call') && typeof delta.arguments === 'string' && delta.arguments.length > 0) {
+                const callKey = stepIndexToCallKey.get(obj.index);
+                const entry = callKey ? streamedFunctionCallsByKey.get(callKey) : null;
+                if (entry) {
+                    entry.argumentsBuffer += delta.arguments;
+                    ensureSseHeadersStarted();
+                    writeGeminiSse(response, {
+                        candidates: [{
+                            content: {
+                                role: 'model',
+                                parts: [{
+                                    functionCall: {
+                                        id: entry.id,
+                                        name: entry.name,
+                                        partialArgs: delta.arguments,
+                                    },
+                                }],
+                            },
+                        }],
+                    });
+                }
+            }
+        } else if (obj.event_type === 'interaction.completed' || obj.event_type === 'interaction.failed') {
+            streamCompletedEvent = obj.interaction || { status: obj.event_type === 'interaction.failed' ? 'failed' : 'completed' };
+        }
+    };
+
+    let initialStreamDone = false;
+    let reconnects = 0;
 
     try {
+        if (useStreamingCreate) {
+            // Streaming with tools: create via POST /interactions?alt=sse with background=true, store=true,
+            // stream=true, stream_function_call_arguments=true so arguments_delta chunks flow immediately while
+            // still retaining an interactionId for disconnect recovery via GET ?stream=true&last_event_id=...
+            const streamCreatePayload = {
+                ...payload,
+                stream: true,
+                generation_config: {
+                    ...(payload.generation_config || {}),
+                    stream_function_call_arguments: true,
+                },
+            };
+            const streamBodyStr = JSON.stringify(streamCreatePayload);
+
+            for (let attempt = 1; attempt <= MAX_CREATE_CONNECT_RETRIES; attempt++) {
+                try {
+                    const streamRes = await transport.stream({
+                        host,
+                        path: `${basePath}?alt=sse`,
+                        method: 'POST',
+                        headers: makeHeaders(),
+                        body: streamBodyStr,
+                        idleCycleMs: sseIdleCycleMs,
+                        abortSignal,
+                        onHeaders: () => ensureSseHeadersStarted(),
+                        onFrame: handleSseFrame,
+                    });
+
+                    if (streamRes.status === 401 && !sseHeadersStarted && attempt < MAX_CREATE_CONNECT_RETRIES) {
+                        currentAuthHeader = await getAuthHeader(true);
+                        continue;
+                    }
+                    if (streamRes.status !== 200 && !sseHeadersStarted) {
+                        const status = streamRes.status || 500;
+                        const errorText = streamRes.errorText || 'Failed to create Vertex AI streaming interaction';
+                        console.warn(`${apiName} Interactions streaming create returned error: ${status} ${errorText}`);
+                        response.statusCode = status === 401 ? 400 : status;
+                        return response.end(errorText, 'utf-8');
+                    }
+                    initialStreamDone = true;
+                    break;
+                } catch (err) {
+                    if (err?.name === 'AbortError') {
+                        return;
+                    }
+                    if (!sseHeadersStarted && !interactionId && err?.isPreSendConnectionError && attempt < MAX_CREATE_CONNECT_RETRIES) {
+                        console.warn(`${apiName} Interactions streaming create pre-send connection error (attempt ${attempt}/${MAX_CREATE_CONNECT_RETRIES}): ${err.message}`);
+                        await delay(retryBaseDelayMs * attempt);
+                        continue;
+                    }
+                    if (interactionId) {
+                        if (err.message !== 'SSE_IDLE_CYCLE') {
+                            console.warn(`${apiName} Interactions POST SSE interrupted (${err.code || err.message}); recovering via GET poll (reconnect #1)`);
+                        }
+                        reconnects++;
+                        initialStreamDone = true;
+                        break;
+                    }
+                    throw err;
+                }
+            }
+
+            if (!interactionId && !streamCompletedEvent) {
+                throw new Error(`${apiName} Interactions streaming API ended without returning an interaction ID`);
+            }
+        } else {
+            // Step 1: Create background interaction (only retry on pre-send connection/TLS/preflight-PING errors or 401 to avoid duplicate billing)
+            const bodyStr = JSON.stringify(payload);
+            let createRes = null;
+            for (let attempt = 1; attempt <= MAX_CREATE_CONNECT_RETRIES; attempt++) {
+                try {
+                    const res = await transport.request({
+                        host,
+                        path: basePath,
+                        method: 'POST',
+                        headers: makeHeaders(),
+                        body: bodyStr,
+                        timeoutMs: createRequestTimeoutMs,
+                        abortSignal,
+                    });
+                    if (res.status === 401 && attempt < MAX_CREATE_CONNECT_RETRIES) {
+                        currentAuthHeader = await getAuthHeader(true);
+                        continue;
+                    }
+                    createRes = res;
+                    break;
+                } catch (err) {
+                    if (err?.name === 'AbortError' || !err?.isPreSendConnectionError || attempt === MAX_CREATE_CONNECT_RETRIES) {
+                        throw err;
+                    }
+                    console.warn(`${apiName} Interactions create pre-send connection error (attempt ${attempt}/${MAX_CREATE_CONNECT_RETRIES}): ${err.message}`);
+                    await delay(retryBaseDelayMs * attempt);
+                }
+            }
+
+            if (!createRes || (createRes.status !== 200 && createRes.status !== 201)) {
+                const status = createRes?.status || 500;
+                const errorText = createRes?.text || 'Failed to create Vertex AI interaction';
+                console.warn(`${apiName} Interactions API returned error: ${status} ${errorText}`);
+                if (stream) {
+                    response.statusCode = status === 401 ? 400 : status;
+                    return response.end(errorText, 'utf-8');
+                }
+                const errorJson = tryParse(errorText) ?? { error: true };
+                return response.status(500).send(errorJson);
+            }
+
+            created = JSON.parse(createRes.text);
+            if (!created.id) {
+                throw new Error(`${apiName} Interactions API did not return an interaction ID`);
+            }
+            registerInteractionId(created.id);
+        }
+
         if (!stream) {
             // Non-streaming mode: poll GET /interactions/{id} until terminal status
             let finalInteraction = created;
@@ -1373,221 +1640,187 @@ export async function executeVertexInteraction({
 
         // Streaming mode: establish Express SSE response with periodic keep-alive comments,
         // stream live deltas from Vertex Interactions SSE with auto-reconnect + short-GET recovery.
-        response.statusCode = 200;
-        response.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-        response.setHeader('Cache-Control', 'no-cache');
-        response.setHeader('Connection', 'keep-alive');
-        response.setHeader('X-Accel-Buffering', 'no');
-        if (typeof response.flushHeaders === 'function') {
-            response.flushHeaders();
-        }
+        ensureSseHeadersStarted();
 
-        const heartbeatTimer = setInterval(() => {
-            if (!response.writableEnded && !abortSignal?.aborted) {
-                response.write(': keep-alive\n\n');
+        let finalInteraction = isTerminalStatus(created?.status) ? created : null;
+
+        if (!finalInteraction && initialStreamDone) {
+            if (abortSignal?.aborted || response.writableEnded) {
+                return;
             }
-        }, sseHeartbeatMs);
-
-        let lastEventId = '';
-        const seenEventIds = new Set();
-        let emittedThought = '';
-        let emittedText = '';
-        const stepTypesByIndex = new Map();
-        let reconnects = 0;
-        let finalInteraction = isTerminalStatus(created.status) ? created : null;
-
-        try {
-            while (!finalInteraction) {
-                if (abortSignal?.aborted || response.writableEnded) {
-                    return;
-                }
-                if (Date.now() - startedAt > maxTotalWaitMs) {
-                    throw new Error(`${apiName} background interaction ${interactionId} timed out after ${Math.round(maxTotalWaitMs / 1000)}s`);
-                }
-
-                const sseQuery = lastEventId
-                    ? `?stream=true&alt=sse&last_event_id=${encodeURIComponent(lastEventId)}`
-                    : '?stream=true&alt=sse';
-
-                let streamCompletedEvent = null;
-                let streamUnauthorized = false;
-
-                try {
-                    const streamRes = await transport.stream({
-                        host,
-                        path: `${basePath}/${interactionId}${sseQuery}`,
-                        headers: makeHeaders(),
-                        idleCycleMs: sseIdleCycleMs,
-                        abortSignal,
-                        onFrame: ({ id, data }) => {
-                            if (id) {
-                                lastEventId = id;
-                            }
-                            if (!data || data === '[DONE]') {
-                                return;
-                            }
-                            let obj;
-                            try {
-                                obj = JSON.parse(data);
-                            } catch {
-                                return;
-                            }
-                            if (obj.event_id) {
-                                if (seenEventIds.has(obj.event_id)) {
-                                    return;
-                                }
-                                seenEventIds.add(obj.event_id);
-                                lastEventId = obj.event_id;
-                            }
-                            if (obj.event_type === 'step.start') {
-                                stepTypesByIndex.set(obj.index, obj.step?.type || '');
-                            } else if (obj.event_type === 'step.delta') {
-                                const delta = obj.delta || {};
-                                const stepType = stepTypesByIndex.get(obj.index);
-                                if (includeReasoning && (delta.type === 'thought_summary' || stepType === 'thought') && typeof delta.content?.text === 'string' && delta.content.text.length > 0) {
-                                    emittedThought += delta.content.text;
-                                    writeGeminiSse(response, {
-                                        candidates: [{
-                                            content: {
-                                                role: 'model',
-                                                parts: [{ thought: true, text: delta.content.text }],
-                                            },
-                                        }],
-                                    });
-                                } else if ((delta.type === 'text' || stepType === 'model_output') && typeof delta.text === 'string' && delta.text.length > 0) {
-                                    emittedText += delta.text;
-                                    writeGeminiSse(response, {
-                                        candidates: [{
-                                            content: {
-                                                role: 'model',
-                                                parts: [{ text: delta.text }],
-                                            },
-                                        }],
-                                    });
-                                }
-                            } else if (obj.event_type === 'interaction.completed' || obj.event_type === 'interaction.failed') {
-                                streamCompletedEvent = obj.interaction || { status: obj.event_type === 'interaction.failed' ? 'failed' : 'completed' };
-                            }
-                        },
-                    });
-
-                    if (streamRes.status === 401) {
-                        streamUnauthorized = true;
-                    } else if (streamRes.status !== 200 && !streamCompletedEvent) {
-                        console.warn(`${apiName} Interactions SSE returned ${streamRes.status}: ${streamRes.errorText?.slice(0, 300)}`);
-                    }
-                } catch (err) {
-                    if (err?.name === 'AbortError') {
-                        return;
-                    }
-                    if (err.message !== 'SSE_IDLE_CYCLE') {
-                        console.warn(`${apiName} Interactions SSE interrupted (${err.code || err.message}); recovering via GET poll (reconnect #${reconnects + 1})`);
-                    }
-                }
-
-                if (abortSignal?.aborted || response.writableEnded) {
-                    return;
-                }
-
-                if (streamUnauthorized) {
-                    currentAuthHeader = await getAuthHeader(true);
-                }
-
-                // Always verify status / fetch authoritative final JSON via short retryable GET
+            if (interactionId) {
                 const checkRes = await shortRequestWithRetry('GET', `${basePath}/${interactionId}`, null, { expectJson: true });
                 if (checkRes.status === 200 && checkRes.json && isTerminalStatus(checkRes.json.status)) {
                     finalInteraction = checkRes.json;
-                    break;
-                }
-                if (streamCompletedEvent && isTerminalStatus(streamCompletedEvent.status)) {
+                } else if (streamCompletedEvent && isTerminalStatus(streamCompletedEvent.status)) {
                     finalInteraction = checkRes.json || streamCompletedEvent;
-                    break;
                 }
+            } else if (streamCompletedEvent && isTerminalStatus(streamCompletedEvent.status)) {
+                finalInteraction = streamCompletedEvent;
+            }
+        }
 
-                reconnects++;
-                await delay(pollInitialMs);
+        while (!finalInteraction) {
+            if (abortSignal?.aborted || response.writableEnded) {
+                return;
+            }
+            if (Date.now() - startedAt > maxTotalWaitMs) {
+                throw new Error(`${apiName} background interaction ${interactionId} timed out after ${Math.round(maxTotalWaitMs / 1000)}s`);
             }
 
-            isFinished = true;
+            const sseQuery = lastEventId
+                ? `?stream=true&alt=sse&last_event_id=${encodeURIComponent(lastEventId)}`
+                : '?stream=true&alt=sse';
 
-            if (isFailedOrCancelledStatus(finalInteraction.status)) {
-                const message = finalInteraction?.error?.message || `${apiName} interaction ended with status: ${finalInteraction.status}`;
-                console.warn(message, finalInteraction);
-                writeGeminiSse(response, { error: { message } });
-                return response.end();
-            }
+            streamCompletedEvent = null;
+            let streamUnauthorized = false;
 
-            const extracted = extractInteractionOutput(finalInteraction, inputStepCount, includeReasoning);
+            try {
+                const streamRes = await transport.stream({
+                    host,
+                    path: `${basePath}/${interactionId}${sseQuery}`,
+                    method: 'GET',
+                    headers: makeHeaders(),
+                    idleCycleMs: sseIdleCycleMs,
+                    abortSignal,
+                    onFrame: handleSseFrame,
+                });
 
-            // Emit any unsent thought summary tail
-            if (includeReasoning) {
-                const unsentThought = getUnsentSuffix(extracted.thoughtText, emittedThought);
-                if (unsentThought.length > 0) {
-                    writeGeminiSse(response, {
-                        candidates: [{
-                            content: {
-                                role: 'model',
-                                parts: [{ thought: true, text: unsentThought }],
-                            },
-                        }],
-                    });
+                if (streamRes.status === 401) {
+                    streamUnauthorized = true;
+                } else if (streamRes.status !== 200 && !streamCompletedEvent) {
+                    console.warn(`${apiName} Interactions SSE returned ${streamRes.status}: ${streamRes.errorText?.slice(0, 300)}`);
+                }
+            } catch (err) {
+                if (err?.name === 'AbortError') {
+                    return;
+                }
+                if (err.message !== 'SSE_IDLE_CYCLE') {
+                    console.warn(`${apiName} Interactions SSE interrupted (${err.code || err.message}); recovering via GET poll (reconnect #${reconnects + 1})`);
                 }
             }
 
-            // Emit any unsent output text tail
-            const unsentText = getUnsentSuffix(extracted.responseText, emittedText);
-            if (unsentText.length > 0) {
-                const textPart = { text: unsentText };
-                if (extracted.thoughtSignature && extracted.functionCallParts.length === 0) {
-                    textPart.thoughtSignature = extracted.thoughtSignature;
-                }
+            if (abortSignal?.aborted || response.writableEnded) {
+                return;
+            }
+
+            if (streamUnauthorized) {
+                currentAuthHeader = await getAuthHeader(true);
+            }
+
+            // Always verify status / fetch authoritative final JSON via short retryable GET
+            const checkRes = await shortRequestWithRetry('GET', `${basePath}/${interactionId}`, null, { expectJson: true });
+            if (checkRes.status === 200 && checkRes.json && isTerminalStatus(checkRes.json.status)) {
+                finalInteraction = checkRes.json;
+                break;
+            }
+            if (streamCompletedEvent && isTerminalStatus(streamCompletedEvent.status)) {
+                finalInteraction = checkRes.json || streamCompletedEvent;
+                break;
+            }
+
+            reconnects++;
+            await delay(pollInitialMs);
+        }
+
+        isFinished = true;
+
+        if (isFailedOrCancelledStatus(finalInteraction.status)) {
+            const message = finalInteraction?.error?.message || `${apiName} interaction ended with status: ${finalInteraction.status}`;
+            console.warn(message, finalInteraction);
+            writeGeminiSse(response, { error: { message } });
+            return response.end();
+        }
+
+        const extracted = extractInteractionOutput(finalInteraction, inputStepCount, includeReasoning);
+
+        // Emit any unsent thought summary tail
+        if (includeReasoning) {
+            const unsentThought = getUnsentSuffix(extracted.thoughtText, emittedThought);
+            if (unsentThought.length > 0) {
                 writeGeminiSse(response, {
                     candidates: [{
                         content: {
                             role: 'model',
-                            parts: [textPart],
+                            parts: [{ thought: true, text: unsentThought }],
                         },
-                    }],
-                });
-            } else if (extracted.thoughtSignature && extracted.functionCallParts.length === 0) {
-                // Attach signature on a final empty-text part when all text was already streamed
-                writeGeminiSse(response, {
-                    candidates: [{
-                        content: {
-                            role: 'model',
-                            parts: [{ text: '', thoughtSignature: extracted.thoughtSignature }],
-                        },
-                        finishReason: 'STOP',
                     }],
                 });
             }
+        }
 
-            // Emit inline media parts and functionCall parts (with thoughtSignature attached)
-            const finalParts = [...extracted.inlineDataParts, ...extracted.functionCallParts];
-            if (finalParts.length > 0) {
-                writeGeminiSse(response, {
-                    candidates: [{
-                        content: {
-                            role: 'model',
-                            parts: finalParts,
-                        },
-                        finishReason: finalInteraction.status === 'incomplete' ? 'MAX_TOKENS' : 'STOP',
-                    }],
-                });
-            } else if (finalInteraction.status === 'incomplete' && !extracted.responseText) {
-                const message = `${apiName} response incomplete: max_output_tokens was exhausted before producing output. Increase max_tokens or lower reasoning effort.`;
-                console.warn(message, finalInteraction);
-                writeGeminiSse(response, { error: { message } });
+        // Emit any unsent output text tail
+        const unsentText = getUnsentSuffix(extracted.responseText, emittedText);
+        if (unsentText.length > 0) {
+            const textPart = { text: unsentText };
+            if (extracted.thoughtSignature && extracted.functionCallParts.length === 0) {
+                textPart.thoughtSignature = extracted.thoughtSignature;
             }
+            writeGeminiSse(response, {
+                candidates: [{
+                    content: {
+                        role: 'model',
+                        parts: [textPart],
+                    },
+                }],
+            });
+        } else if (extracted.thoughtSignature && extracted.functionCallParts.length === 0) {
+            // Attach signature on a final empty-text part when all text was already streamed
+            writeGeminiSse(response, {
+                candidates: [{
+                    content: {
+                        role: 'model',
+                        parts: [{ text: '', thoughtSignature: extracted.thoughtSignature }],
+                    },
+                    finishReason: 'STOP',
+                }],
+            });
+        }
 
-            console.info(`${apiName} streaming interaction ${interactionId} finished in ${((Date.now() - startedAt) / 1000).toFixed(1)}s (status=${finalInteraction.status}, reconnects=${reconnects}, tokens=${finalInteraction?.usage?.total_tokens ?? 'n/a'})`);
-            if (!response.writableEnded) {
-                response.end();
-            }
-        } finally {
-            clearInterval(heartbeatTimer);
+        // Emit inline media parts and authoritative functionCall parts (with thoughtSignature attached).
+        // When streaming partialArgs were emitted earlier, attach each call's id so ToolManager finalizes
+        // the streamed entry in place instead of appending a duplicate tool call.
+        const finalFunctionCallParts = streamedFunctionCallsByKey.size > 0
+            ? extracted.functionCallParts.map((part, idx) => {
+                const callId = extracted.functionCallIds[idx];
+                if (!callId || !part?.functionCall) {
+                    return part;
+                }
+                return {
+                    ...part,
+                    functionCall: {
+                        id: callId,
+                        ...part.functionCall,
+                    },
+                };
+            })
+            : extracted.functionCallParts;
+
+        const finalParts = [...extracted.inlineDataParts, ...finalFunctionCallParts];
+        if (finalParts.length > 0) {
+            writeGeminiSse(response, {
+                candidates: [{
+                    content: {
+                        role: 'model',
+                        parts: finalParts,
+                    },
+                    finishReason: finalInteraction.status === 'incomplete' ? 'MAX_TOKENS' : 'STOP',
+                }],
+            });
+        } else if (finalInteraction.status === 'incomplete' && !extracted.responseText) {
+            const message = `${apiName} response incomplete: max_output_tokens was exhausted before producing output. Increase max_tokens or lower reasoning effort.`;
+            console.warn(message, finalInteraction);
+            writeGeminiSse(response, { error: { message } });
+        }
+
+        console.info(`${apiName} streaming interaction ${interactionId} finished in ${((Date.now() - startedAt) / 1000).toFixed(1)}s (status=${finalInteraction.status}, reconnects=${reconnects}, tokens=${finalInteraction?.usage?.total_tokens ?? 'n/a'})`);
+        if (!response.writableEnded) {
+            response.end();
         }
     } finally {
+        if (heartbeatTimer) {
+            clearInterval(heartbeatTimer);
+        }
         abortSignal?.removeEventListener('abort', cancelInteraction);
     }
 }

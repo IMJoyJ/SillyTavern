@@ -247,6 +247,7 @@ export class ToolManager {
     static #tools = new Map();
 
     static #INPUT_DELTA_KEY = '__input_json_delta';
+    static #PARTIAL_ARGS_KEY = '__partialArgs';
 
     /**
      * The maximum number of times to recurse when parsing tool calls.
@@ -541,15 +542,65 @@ export class ToolManager {
                             if (!Array.isArray(toolCalls[choiceIndex])) {
                                 toolCalls[choiceIndex] = [];
                             }
-                            const toolCallIndex = toolCalls[choiceIndex].length;
-                            if (toolCalls[choiceIndex][toolCallIndex] === undefined) {
-                                toolCalls[choiceIndex][toolCallIndex] = {};
+                            const choiceToolCalls = toolCalls[choiceIndex];
+                            const fnCall = part.functionCall;
+                            const callId = typeof fnCall.id === 'string' && fnCall.id.length > 0 ? fnCall.id : '';
+
+                            if (typeof fnCall.partialArgs === 'string') {
+                                let targetToolCall = callId
+                                    ? choiceToolCalls.find(tc => tc && tc.id === callId)
+                                    : null;
+                                if (!targetToolCall) {
+                                    targetToolCall = {};
+                                    choiceToolCalls.push(targetToolCall);
+                                }
+                                if (callId && !targetToolCall.id) {
+                                    targetToolCall.id = callId;
+                                }
+                                if (typeof fnCall.name === 'string' && fnCall.name && !targetToolCall.name) {
+                                    targetToolCall.name = fnCall.name;
+                                }
+                                if (part.thoughtSignature) {
+                                    targetToolCall.thoughtSignature = part.thoughtSignature;
+                                }
+                                targetToolCall[ToolManager.#PARTIAL_ARGS_KEY] = (targetToolCall[ToolManager.#PARTIAL_ARGS_KEY] || '') + fnCall.partialArgs;
+                                continue;
                             }
-                            const targetToolCall = toolCalls[choiceIndex][toolCallIndex];
+
+                            let targetToolCall = callId
+                                ? choiceToolCalls.find(tc => tc && tc.id === callId)
+                                : null;
+                            if (!targetToolCall && typeof fnCall.name === 'string' && fnCall.name) {
+                                targetToolCall = choiceToolCalls.find(
+                                    tc => tc && Object.hasOwn(tc, ToolManager.#PARTIAL_ARGS_KEY) && tc.args === undefined && tc.name === fnCall.name,
+                                );
+                            }
+                            if (targetToolCall) {
+                                delete targetToolCall[ToolManager.#PARTIAL_ARGS_KEY];
+                                if (part.thoughtSignature) {
+                                    targetToolCall.thoughtSignature = part.thoughtSignature;
+                                }
+                                if (callId && !targetToolCall.id) {
+                                    targetToolCall.id = callId;
+                                }
+                                if (typeof fnCall.name === 'string' && fnCall.name && !targetToolCall.name) {
+                                    targetToolCall.name = fnCall.name;
+                                }
+                                if (fnCall.args !== undefined) {
+                                    targetToolCall.args = fnCall.args;
+                                }
+                                continue;
+                            }
+
+                            const toolCallIndex = choiceToolCalls.length;
+                            if (choiceToolCalls[toolCallIndex] === undefined) {
+                                choiceToolCalls[toolCallIndex] = {};
+                            }
+                            targetToolCall = choiceToolCalls[toolCallIndex];
                             if (part.thoughtSignature) {
                                 targetToolCall.thoughtSignature = part.thoughtSignature;
                             }
-                            ToolManager.#applyToolCallDelta(targetToolCall, part.functionCall);
+                            ToolManager.#applyToolCallDelta(targetToolCall, fnCall);
                         }
                     }
                 }
