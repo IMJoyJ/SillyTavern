@@ -454,7 +454,7 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
     const toolNameMap = {};
 
     // https://ai.google.dev/gemini-api/docs/latest-model#prefilled-model-turn-validation
-    const isGemini4 = /^gemini-4(?:-|$)/.test(model);
+    const isGemini4 = /^gemini-(?:4|helium)(?:-|$)/.test(model);
     const noPrefillModel = isGemini4 || /gemini-3\.[678]-flash|gemini-3\.5-flash-lite/.test(model);
 
     const contents = [];
@@ -1287,8 +1287,9 @@ export function calculateGoogleBudgetTokens(maxTokens, reasoningEffort, model) {
 
     function getGeminiThinkingLevel() {
         // https://ai.google.dev/gemini-api/docs/models/gemini-3.7-flash
+        const isHelium = /^gemini-helium(?:-|$)/.test(model);
         const isGemini4 = /^gemini-4(?:-|$)/.test(model);
-        const supportsXHigh = /^gemini-4-(?:hydrogen|neon)(?:-|$)/.test(model);
+        const supportsXHigh = isHelium || /^gemini-4-(?:hydrogen|neon)(?:-|$)/.test(model);
         const noMinimalThinking = isGemini4 || /gemini-3\.[78]-flash/.test(model);
         switch (reasoningEffort) {
             case REASONING_EFFORT.auto:
@@ -1331,7 +1332,7 @@ export function calculateGoogleBudgetTokens(maxTokens, reasoningEffort, model) {
         return getGemini3ProBudget();
     }
 
-    if (/^gemini-4(?:-|$)/.test(model) || /gemini-3[.\d]*-flash/.test(model)) {
+    if (/^gemini-(?:4|helium)(?:-|$)/.test(model) || /gemini-3[.\d]*-flash/.test(model)) {
         return getGeminiThinkingLevel();
     }
 

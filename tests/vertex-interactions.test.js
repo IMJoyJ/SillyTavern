@@ -86,6 +86,7 @@ describe('vertex-interactions helpers', () => {
         expect(isGemini4Model('gemini-4-hydrogen')).toBe(true);
         expect(isGemini4Model('gemini-4-argon')).toBe(true);
         expect(isGemini4Model('gemini-4-carbon-cyber-permissive')).toBe(true);
+        expect(isGemini4Model('gemini-helium')).toBe(true);
         expect(isGemini4Model('gemini-3.8-flash')).toBe(false);
         expect(isGemini4Model('gemini-2.5-pro')).toBe(false);
         expect(isGemini4Model('')).toBe(false);

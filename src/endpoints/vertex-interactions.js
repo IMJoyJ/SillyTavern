@@ -42,7 +42,7 @@ const INTERACTIONS_SAFETY_SETTINGS = [
  * @returns {boolean} True if Gemini 4 model
  */
 export function isGemini4Model(model) {
-    return typeof model === 'string' && /^gemini-4(?:-|$)/.test(model);
+    return typeof model === 'string' && /^gemini-(?:4|helium)(?:-|$)/.test(model);
 }
 
 /**
